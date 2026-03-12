@@ -50,6 +50,11 @@ import { AcApDocument } from './AcApDocument'
 import { AcApFontLoader } from './AcApFontLoader'
 import { AcApProgress } from './AcApProgress'
 import { AcApOpenDatabaseOptions } from './AcDbOpenDatabaseOptions'
+import {
+  AcXRefResolver,
+  type AcXRefFileProvider,
+  type AcXRefResolverOptions
+} from '../xref'
 
 const DEFAULT_BASE_URL = 'https://mlightcad.gitlab.io/cad-data/'
 
@@ -188,6 +193,28 @@ export interface AcApDocManagerOptions {
       continueOnError?: boolean
     }
   }
+
+  /**
+   * Configuration for XRef (external reference) resolution.
+   *
+   * When provided, the viewer will detect and attempt to resolve external
+   * references in DWG files after opening them. A file provider callback
+   * must be supplied to give the resolver access to referenced DWG files.
+   *
+   * @example
+   * ```typescript
+   * AcApDocManager.createInstance({
+   *   xref: {
+   *     fileProvider: async (path) => {
+   *       const response = await fetch(`/api/drawings/${path}`);
+   *       if (!response.ok) return null;
+   *       return response.arrayBuffer();
+   *     }
+   *   }
+   * });
+   * ```
+   */
+  xref?: AcXRefResolverOptions
 }
 
 /**
@@ -215,6 +242,8 @@ export class AcApDocManager {
   private _commandManager: AcEdCommandStack
   /** Plugin manager */
   private _pluginManager: AcApPluginManager
+  /** XRef resolver (optional, enabled via xref options) */
+  private _xrefResolver?: AcXRefResolver
   /** Singleton instance */
   private static _instance?: AcApDocManager
 
@@ -305,6 +334,10 @@ export class AcApDocManager {
       this.loadDefaultFonts()
     }
     this.registerWorkers(options.webworkerFileUrls)
+    // Initialize XRef resolver if configured
+    if (options.xref) {
+      this._xrefResolver = new AcXRefResolver(options.xref)
+    }
     // Load plugins asynchronously (don't await to avoid blocking initialization)
     this.loadPlugins(options.plugins).catch(error => {
       log.error('[AcApDocManager] Error loading plugins:', error)
@@ -510,6 +543,9 @@ export class AcApDocManager {
     options = this.setOptions(options)
     // TODO: The correct way is to create one new context instead of using old context and document
     const isSuccess = await this.context.doc.openUri(url, options)
+    if (isSuccess) {
+      await this.resolveXRefs(url)
+    }
     this.onAfterOpenDocument(isSuccess)
     return isSuccess
   }
@@ -545,6 +581,9 @@ export class AcApDocManager {
       content,
       options
     )
+    if (isSuccess) {
+      await this.resolveXRefs(fileName)
+    }
     this.onAfterOpenDocument(isSuccess)
     return isSuccess
   }
@@ -882,6 +921,71 @@ export class AcApDocManager {
    *
    * @protected
    */
+  /**
+   * Gets the XRef resolver instance, if configured.
+   * Can be used to set or change the file provider at runtime.
+   */
+  get xrefResolver(): AcXRefResolver | undefined {
+    return this._xrefResolver
+  }
+
+  /**
+   * Sets a file provider for xref resolution.
+   * Creates a resolver if one doesn't exist yet.
+   */
+  set xrefFileProvider(provider: AcXRefFileProvider) {
+    if (!this._xrefResolver) {
+      this._xrefResolver = new AcXRefResolver({ fileProvider: provider })
+    } else {
+      this._xrefResolver.fileProvider = provider
+    }
+  }
+
+  /**
+   * Resolves xrefs in the current document's database.
+   * Called automatically after document open if a resolver is configured.
+   */
+  private async resolveXRefs(hostFilePath?: string) {
+    if (!this._xrefResolver) return
+
+    const db = this.context.doc.database
+    const xrefs = this._xrefResolver.scanXRefs(db)
+
+    if (xrefs.length === 0) return
+
+    // Notify listeners that xrefs were detected
+    eventBus.emit('xref-detected', {
+      xrefs: xrefs.map((x) => ({
+        blockName: x.blockName,
+        xrefPathName: x.xrefPathName,
+        isOverlay: x.isOverlay
+      }))
+    })
+
+    // Attempt resolution
+    const result = await this._xrefResolver.resolve(db, hostFilePath)
+
+    // Notify listeners of resolution result
+    eventBus.emit('xref-resolved', {
+      resolvedCount: result.resolved.length,
+      unresolvedCount: result.unresolved.length,
+      unresolved: result.unresolved
+    })
+
+    if (result.unresolved.length > 0) {
+      eventBus.emit('message', {
+        message: `${result.unresolved.length} external reference(s) could not be resolved`,
+        type: 'warning'
+      })
+    }
+
+    if (result.resolved.length > 0) {
+      log.info(
+        `Resolved ${result.resolved.length} xref(s): ${result.resolved.join(', ')}`
+      )
+    }
+  }
+
   protected onBeforeOpenDocument() {
     this.curView.clear()
   }

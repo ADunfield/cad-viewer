@@ -87,6 +87,20 @@ export type AcEdEvents = {
   'measurement-added': MeasurementRecord
   /** Emitted when all active measurement overlays should be cleared */
   'measurements-cleared': undefined
+  /** Emitted when xref blocks are detected in a drawing */
+  'xref-detected': {
+    /** List of xref block names and file paths found */
+    xrefs: Array<{ blockName: string; xrefPathName: string; isOverlay: boolean }>
+  }
+  /** Emitted after xref resolution completes */
+  'xref-resolved': {
+    /** Number of xrefs successfully resolved */
+    resolvedCount: number
+    /** Number of xrefs that failed to resolve */
+    unresolvedCount: number
+    /** Details of unresolved xrefs */
+    unresolved: Array<{ blockName: string; reason: string }>
+  }
 }
 
 /**
